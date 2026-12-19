@@ -1,0 +1,12 @@
+# Core dependencies for borrowed GUI-JEPA modules (desktop inference & pretraining)
+# Excludes AndroidControl (tfrecord, android_env) and Qwen2.5-VL baseline (peft, vllm).
+# Note: macOS x86_64 requires torch<=2.2.2; Apple Silicon / Linux can use torch>=2.4.
+torch>=2.2
+torchvision>=0.17
+timm>=1.0
+transformers>=4.45,<5.0
+huggingface_hub>=0.25,<1.0
+numpy<2
+pillow
+tqdm
+gguf>=0.17

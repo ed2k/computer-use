@@ -1,0 +1,144 @@
+# GUI-JEPA + SADL Engineering Notes (macOS Desktop Adaptation)
+
+This document summarizes the end-to-end work integrating **GUI-JEPA** ([`bcwang-sjtu/GUI-JEPA`](https://github.com/bcwang-sjtu/GUI-JEPA), MIT) and **SADL** ([`zju3dv/SADL`](https://github.com/zju3dv/SADL), MIT) into this `computer-use` repository for fast, lightweight macOS desktop GUI automation via `agent-desktop`.
+
+---
+
+## 1. Borrowed Core & Desktop Bridge (`jepa/`)
+
+### What Was Borrowed from `bcwang-sjtu/GUI-JEPA` (MIT)
+Only the platform-agnostic core modules were imported into `jepa/gui_jepa/` (with `jepa/LICENSE` preserved):
+- `models.py` — Frozen ViT-L/16 JEPA encoder loader, 3-layer `LatentPredictor`, `StructuralHead`, and MiniLM `CrossEncoderMatcher`.
+- `actions.py` — 16-d action vector encoding and candidate action enumeration (`click`, `input_text`, `scroll`, global navigation).
+- `roi.py` — Patch-grid ROI pooling (`roi_pool`, `batch_roi`) over normalized `[0, 1]` element boxes.
+- `rankers.py` — Type-gated `ClickReranker` combining MiniLM cross-encoder text matching with 11-d element geometry/actionability flags.
+- `clip_text.py`, `text_utils.py`, `pretrain.py` — Cached frozen CLIP text encoder, text helpers, and `IJEPA` pretraining objective.
+
+*(Excluded: AndroidControl TFRecord/proto parsers, dataset preprocessing scripts, and the Qwen2.5-VL-7B LoRA baseline.)*
+
+### `agent-desktop` Bridge (`jepa/desktop_adapter.py`)
+`snapshot_to_jepa_step()` converts `agent-desktop snapshot --include-bounds` JSON into GUI-JEPA's normalized tensors:
+- `cand_bounds`: `(N, 4)` normalized `[x0, y0, x1, y1]` relative to window bounds.
+- `cand_flags`: `(N, 4)` `[clickable, long_clickable, editable, scrollable]`.
+- `cand_texts`: `name | role | ax_identifier` labels for MiniLM matching.
+- `cand_refs`: `agent-desktop` `@ref` IDs mapped back by `map_selected_action_to_ref()`.
+
+### Local Environment Notes (macOS `x86_64`)
+Because PyTorch dropped `macosx_*_x86_64` wheels after `2.2.2`, `.venv` (Python 3.11 via `uv`) pins compatible versions in `jepa/requirements.txt`:
+- `torch==2.2.2`, `torchvision==0.17.2`, `timm>=1.0`, `transformers>=4.45,<5.0` (`4.49.0`), `huggingface_hub>=0.25,<1.0`, `gguf>=0.17`.
+
+---
+
+## 2. Live WeChat Testing & macOS Quirks (`jepa/test_live_action_ranking.py`, `jepa/wechat_jepa_agent.py`)
+
+### Zero-Shot Action Ranking (Pretrained `LilCC/GUI-JEPA` on WeChat `w-266`)
+On 67 extracted WeChat UI elements (77 candidate actions):
+- `"Click the Search box"` → **Exact hit** (`Search | textfield`, promoted from #3 to #1 by `ClickReranker`).
+- `"Click Contacts"` → **Exact hit** (`Contacts | button`, #1 with score `+8.98`).
+- `"Click File Transfer"` → **Exact hit** (`session_item_File Transfer`, score `+8.18`).
+- `"Scroll down"` → **Action type hit** (`scroll dir=up`, reflecting AndroidControl's inverted finger-swipe convention).
+- `"Open Chat History"` → Near miss (wide desktop chat-bubble `statictext` outscored `Chat History` under Android-trained heads).
+
+### End-to-End WeChat Agent Run
+`jepa/wechat_jepa_agent.py` successfully read the first two chat tabs (`mimi` and `ht`), used GUI-JEPA to locate and open `File Transfer`, verified `Active Chat == "File Transfer"`, typed and sent `"test from jepa"`, and confirmed delivery in the chat list.
+
+**WeChat macOS Qt Quirks Handled:**
+1. Headless `agent-desktop click <ref>` returns `ok: true` on Qt `session_item_*` without switching chats → use headed `agent-desktop mouse-click --headed --xy=<cx>,<cy>`.
+2. Secondary WeChat popup windows (e.g. `w-2097`) can overlap the main window (`w-266`) → raise `w-266` by clicking its right-side title bar before interacting.
+3. Taking a snapshot can shift WeChat's virtualized `session_list` or omit `available_actions` right after scrolling → scroll Chats list to top (`mouse-wheel --dy=80`) and use full snapshots (`require_ref=False`).
+
+---
+
+## 3. Single-File Q8_0 GGUF Packaging (`jepa/export_gguf.py`, `jepa/gguf_loader.py`, `jepa/verify_gguf.py`)
+
+All 6 GUI-JEPA components (950 tensors, max name length 61 ≤ GGUF's 64-byte limit) plus all Hugging Face configs and tokenizer files were packed into one offline Q8_0 GGUF file (`jepa/checkpoints/gui-jepa-q8_0.gguf`), dropping the unused ~350 MB CLIP vision tower.
+
+- **Quantization rule:** Large 2D weight matrices (`numel >= 4096`, `shape[-1] % 32 == 0`) → `Q8_0` (335/950 tensors). Biases, LayerNorms, positional embeddings, `patch_embed`, `logit_scale`, and `kind_bias` → kept `F32` (615/950 tensors).
+
+| Metric | Original FP32 | Packaged Q8_0 GGUF |
+| :--- | :--- | :--- |
+| **Total Size** | 1,814.0 MB raw (~2.12 GB on disk w/ CLIP) | **496.8 MB** (**3.65× smaller**) |
+| **ViT-L/16 Latent Cosine Similarity** | 1.000000 | **0.999949** |
+| **Action Score MAE** | 0.0000 | **0.017 – 0.039** |
+| **Top-1 Action Agreement** | — | **4 / 4 (100%)** |
+
+---
+
+## 4. 20M–22M Student Distillation with `zju3dv/SADL` on Colab T4
+
+To shrink the 304M (`1.1 GB`) ViT-L/16 visual encoder into a ~20M CPU-friendly drop-in replacement (`(B, 196, 1024)` output), we borrowed the official MIT-licensed **Supply And Demand Loss** (`CanonicalCapacityMatching` + `GaussianQQRegularizer`) from `zju3dv/SADL` into `jepa/sadl/regularizers.py`.
+
+### Distillation Objective
+- **Student:** ViT-Small encoder (`embed_dim=384, num_heads=6`) → $H \in \mathbb{R}^{B \times 196 \times 384}$, followed by a `Linear(384,384) -> BatchNorm1d -> GELU -> Linear(384,1024)` projector → $Z \in \mathbb{R}^{B \times 196 \times 1024}$.
+- **Loss:** $\mathcal{L} = \text{SmoothL1}(Z, T) + \alpha(1 - \cos(Z, T)) + \lambda_{\text{SADL}} \cdot \text{SADL}(H, \text{sg}(Z))$ where $T$ is the frozen 304M GUI-JEPA ViT-L/16 teacher target.
+- **Note on SADL tensor layout:** `CanonicalCapacityMatching.forward(h_cls, projected_latents)` expects `h_cls` in `(B, T, D_h)` and `projected_latents` in `(T, B, D_z)`.
+- **Compute:** Local Intel Mac MPS stalled >5 min on the initial teacher forward pass; running via **Colab CLI (`colab new --gpu T4`)** encoded 1,680–2,732 images in **23–41s** and finished 40 epochs in **~7 min**.
+
+### Dataset Format (`jepa/checkpoints/student_20m/distill_data.pt`, 884 MB)
+Saved for future offline fine-tuning and inspected with `jepa/view_distill_dataset.py` (local web UI with 14×14 teacher latent norm heatmaps):
+- `x_train_u8`: `(1620, 3, 224, 224)` `uint8` RGB (`0–255`)
+- `y_train_fp16`: `(1620, 196, 1024)` `float16` ViT-L/16 teacher patch tokens
+- `x_val_u8`: `(60, 3, 224, 224)` `uint8`, `y_val_fp16`: `(60, 196, 1024)` `float16`
+- `imagenet_mean` / `imagenet_std` for normalization
+
+### v1 vs. v2 Distillation & Live WeChat Benchmark
+- **v1 (`colab_train_20m.py`):** 20.43M (`depth=11`, random init), 600 ScreenSpot images, 40 epochs.
+- **v2 (`colab_train_20m_v2.py`):** 22.21M (**DINO-pretrained `vit_small_patch16_224.dino`**, `depth=12`), **all 1,272 ScreenSpot screenshots + 60 local macOS `captures/`** (streamed directly to `224×224` to stay under Colab's 12.7 GB RAM), differential LR (`3e-4` backbone / `1e-3` projector), `SmoothL1 + 2× Cosine + SADL`, 40 epochs.
+
+| Metric | Teacher (304M ViT-L/16) | Student v1 (20M scratch) | **Student v2 (22M DINO + SADL)** |
+| :--- | :--- | :--- | :--- |
+| **Parameters** | 304M | 20.43M | **22.21M** |
+| **Size (Q8_0 GGUF)** | ~320 MB (1.1 GB FP32) | 21.9 MB | **23.7 MB** (85 MB FP32) |
+| **CPU Encode Latency** | 380 ms | 27 ms | **30 ms (12.7× faster)** |
+| **Held-Out Val Cosine** | 1.0000 | 0.7698 | **0.8928** (+0.123) |
+| **Val SmoothL1 Loss** | 0.0000 | 0.7896 | **0.4693** (−41% error) |
+| **Encoder Effective Rank (`H_erank`)** | — | 69.0 | **199.3** (2.9× higher, collapse-free) |
+| **Live WeChat Patch Cosine** | 1.0000 | 0.6674 | **0.8319** (+0.165) |
+| **Action Score MAE vs. Teacher** | 0.000 | 0.46 – 1.03 | **0.32 – 0.51** |
+| **Live WeChat Top-1 Agreement** | 6 / 6 | 3 / 6 (50%) | **4 / 6 (67%)** |
+
+---
+
+## 5. `2×2` Tiled High-Res Encoding & macOS Policy-Head Fine-Tuning
+
+Even the 304M teacher missed some macOS desktop targets because the downstream policy heads (`StructuralHead`, `ClickReranker`) were trained on AndroidControl mobile screens and `224×224` blurs desktop UIs. Two upgrades addressed both bottlenecks:
+
+1. **`2×2` Tiled High-Res Encoder (`jepa/tiled_encoder.py`):**
+   - Batches `[global, TL, TR, BL, BR]` (5 × `224×224`) in one forward pass through the 22M v2 student.
+   - Stitches the 4 quadrant outputs into a **`28×28` patch grid** (`448×448` effective resolution) for crisp `roi_pool(..., grid=28)` and blends its 2×2-pooled `14×14` map with the global view for `LatentPredictor`.
+2. **macOS Step Recorder + Policy-Head Fine-Tuner (`jepa/record_macos_steps.py`, `jepa/finetune_desktop_heads.py`):**
+   - Captured **262 macOS desktop steps** across Google Chrome (86), Brave Browser (102), Warp (8), and Antigravity IDE (66) — split 210 train / 52 held-out val.
+   - Kept the 22M v2 student, CLIP, and MiniLM backbones frozen and fine-tuned only **`StructuralHead` + `ClickReranker.head`** (~1.2M params) for 30 epochs on CPU (110s).
+   - **Held-out macOS Top-1 Accuracy:** **`55.8% → 88.5%`** (**+32.7 pts**), saved as an **8.49 MB** adapter (`jepa/checkpoints/desktop_heads/desktop_heads.pt`).
+
+---
+
+## 6. File Inventory & Quick Commands
+
+### Key Files
+- **Core & Adapters:** `jepa/gui_jepa/`, `jepa/sadl/`, `jepa/desktop_adapter.py`, `jepa/student_jepa.py`, `jepa/tiled_encoder.py`
+- **GGUF Packaging & Loading:** `jepa/export_gguf.py`, `jepa/gguf_loader.py`, `jepa/verify_gguf.py`
+- **Training & Recording:** `jepa/colab_train_20m.py`, `jepa/colab_train_20m_v2.py`, `jepa/train_sadl_student.py`, `jepa/train_sadl_student_colab.ipynb`, `jepa/record_macos_steps.py`, `jepa/finetune_desktop_heads.py`
+- **Tools & Demos:** `jepa/test_live_action_ranking.py`, `jepa/wechat_jepa_agent.py`, `jepa/view_distill_dataset.py`
+- **Saved Weights (gitignored under `jepa/checkpoints/`):**
+  - `gui-jepa-q8_0.gguf` (496.8 MB — full 6-component pipeline)
+  - `student_20m/gui-jepa-student-20m-v2-q8_0.gguf` (23.7 MB — 22M DINO+SADL encoder)
+  - `student_20m/student_20m_v2_best.pt` (85 MB — pre-quantization FP32 weights)
+  - `student_20m/distill_data.pt` (884 MB — 1,680 cached `(image, teacher_latent)` pairs)
+  - `desktop_heads/desktop_heads.pt` (8.49 MB — macOS-adapted policy heads)
+
+### Common Commands
+```bash
+# View the 1,680-image distillation dataset + 14x14 teacher heatmaps
+.venv/bin/python jepa/view_distill_dataset.py --port 8765
+
+# Dry-run action ranking on any live macOS window
+.venv/bin/python jepa/test_live_action_ranking.py --app WeChat --instructions "Click the Search box" "Open Chat History"
+
+# Record more macOS desktop steps (auto or interactive) and re-fine-tune the 8.5 MB desktop heads
+.venv/bin/python jepa/record_macos_steps.py --auto-synth --app WeChat
+.venv/bin/python jepa/finetune_desktop_heads.py --epochs 30
+
+# Re-export full GUI-JEPA pipeline to Q8_0 or Q4_0 GGUF
+.venv/bin/python jepa/export_gguf.py --quant q8_0
+```
