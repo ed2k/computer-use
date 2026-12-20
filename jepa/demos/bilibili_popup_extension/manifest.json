@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Bilibili Login Popup Closer & Auto-Resume",
+  "version": "1.0.0",
+  "description": "Watches Bilibili tabs, automatically closes mid-video login popups (Chinese or English), and resumes paused video playback. Works on Chrome & Edge (Windows/macOS/Linux).",
+  "permissions": ["storage"],
+  "host_permissions": ["*://*.bilibili.com/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Bilibili Popup Closer"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.bilibili.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
