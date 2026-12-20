@@ -2,6 +2,10 @@
 
 This document summarizes the end-to-end work integrating **GUI-JEPA** ([`bcwang-sjtu/GUI-JEPA`](https://github.com/bcwang-sjtu/GUI-JEPA), MIT) and **SADL** ([`zju3dv/SADL`](https://github.com/zju3dv/SADL), MIT) into this `computer-use` repository for fast, lightweight macOS desktop GUI automation via `agent-desktop`.
 
+- **Kaggle Dataset (Public Checkpoints, Distillation Data, Scripts & Docs):** https://www.kaggle.com/datasets/ed2ked2k/gui-jepa-sadl-distill-checkpoints
+- **v4 YOLO-JEPA Architecture Proposal:** [v4_yolo_jepa_proposal.md](file:///Users/admin/Documents/GitHub/computer-use/docs/v4_yolo_jepa_proposal.md)
+- **Project License:** [LICENSE](file:///Users/admin/Documents/GitHub/computer-use/LICENSE) (`MIT + NO CLAUDE License / MITNC-1.0`; upstream MIT notices preserved for `GUI-JEPA` and `SADL`).
+
 ---
 
 ## 1. Borrowed Core & Desktop Bridge (`jepa/`)
@@ -136,17 +140,25 @@ Even the 304M teacher missed some macOS desktop targets because the downstream p
      - Action-Kind Accuracy: **`83.4%`** (peak `84.5%`)
      - Per-kind Top-1: `hotkey` **100%**, `scroll` **100%** (was 20%), `open_app` **100%**, `wait` **100%**, `right_click` **80.0%** (was 2.5%), `input_text` **77.6%**, `double_click` **65.0%** (was 0.0%), `click` **44.2%** (was 26.3%).
    - Saved as `jepa/checkpoints/macos_v3/macos_desktop_actions_v3.pt` (`action_space="macos_v2_actcond"`).
+5. **All-in-One `18.28M` End-to-End Pipeline (`jepa/tiny_jepa_20m.py`, `jepa/colab_train_all_in_one_20m.py`):**
+   - Replaced all 3 legacy backbones (`38.9M` predictor + `63M` CLIP + `2× 33M` MiniLM = `175M`) with a single shared **`11.17M` `prajjwal1/bert-mini`**, a **`0.97M` 2-layer `192-d` `TinyLatentPredictor`**, and **`0.61M`** 8-action/bi-encoder heads on top of our **`5.52M`** distilled native macOS ViT-Tiny encoder.
+   - Packaged into a single offline **`20.49 MB` `Q8_0` GGUF** (`gui-jepa-all-in-one-19m-macos-q8_0.gguf`, tokenizer embedded): **`7 / 7 (100.0%)`** on the 8-action + exact target suite, cold-loads in `~0.7–2.0 s` on Intel CPU.
+6. **v4 / v4b Single-Backbone `18.65M` YOLO-JEPA (`jepa/colab_train_v4_yolo_jepa.py`, `jepa/colab_train_v4_stageb_unfreeze.py`):**
+   - Attached a **`0.37M` anchor-free `TinyYoloBoxHead`** directly onto JEPA's shared `28×28` visual feature grid (`h_28`), eliminating the need for `agent-desktop snapshot` on opaque `<canvas>` / remote-desktop / non-accessible apps.
+   - **Stage A (frozen ViT, 50 epochs on 1,200 OS-Atlas macOS + 99 OmniAct desktop screens):** `val_R@48 (IoU≥0.50) = 35.9%`, `(IoU≥0.30) = 51.3%`.
+   - **Stage B (unfrozen ViT blocks 10–11 + `norm` + `0.15×` feature-anchor loss, 25 epochs in 58.4s on T4):** `val_R@48 (IoU≥0.50)` lifted to **`38.7%`** (`+2.8 pts`), `(IoU≥0.30)` lifted to **`52.5%`**, with `anchor_cos = 0.9987` and **`7 / 7 (100.0%)`** 8-action accuracy preserved.
+   - **CPU Benchmark (Without YOLO vs. With YOLO v4b):** `+1.92 MB` (`20.49 → 22.41 MB` offline GGUF), **`12.0 ms`** for `32` pure-pixel UI boxes, zero accuracy regression.
 
 ---
 
 ## 6. File Inventory & Quick Commands
 
 ### Key Files
-- **Core & Adapters:** `jepa/gui_jepa/`, `jepa/sadl/`, `jepa/desktop_adapter.py`, `jepa/student_jepa.py`, `jepa/tiled_encoder.py`
+- **Core & Adapters:** `jepa/gui_jepa/`, `jepa/sadl/`, `jepa/desktop_adapter.py`, `jepa/student_jepa.py`, `jepa/tiled_encoder.py`, `jepa/tiny_jepa_20m.py`
 - **GGUF Packaging & Loading:** `jepa/export_gguf.py`, `jepa/gguf_loader.py`, `jepa/verify_gguf.py`
-- **Training & Recording:** `jepa/colab_train_20m.py`, `jepa/colab_train_20m_v2.py`, `jepa/colab_train_macos_v3.py`, `jepa/train_sadl_student.py`, `jepa/train_sadl_student_colab.ipynb`, `jepa/record_macos_steps.py`, `jepa/finetune_desktop_heads.py`
-- **Tools & Demos:** `jepa/test_live_action_ranking.py`, `jepa/wechat_jepa_agent.py`, `jepa/view_distill_dataset.py`, `jepa/inspect_around_mouse.py`
-- **Saved Weights (gitignored under `jepa/checkpoints/`):**
+- **Training & Recording:** `jepa/colab_train_20m.py`, `jepa/colab_train_20m_v2.py`, `jepa/colab_train_macos_v3.py`, `jepa/colab_train_macos_actions.py`, `jepa/colab_train_5m_macos.py`, `jepa/colab_train_all_in_one_20m.py`, `jepa/colab_train_v4_yolo_jepa.py`, `jepa/colab_train_v4_stageb_unfreeze.py`, `jepa/ablation_sadl_colab.py`, `jepa/record_macos_steps.py`, `jepa/finetune_desktop_heads.py`
+- **Demos & Tools:** `jepa/demos/` (`demo1_icon_grounding.py`, `demo1_live_finder_clicks.py`, `demo2_action_verifier.py`, `demo3_finder_8actions.py`, `demo4_semantic_watcher.py`, `benchmark_yolo_vs_no_yolo.py`), `jepa/inspect_around_mouse.py`, `jepa/run_wechat_v3_macos.py`, `jepa/view_distill_dataset.py`
+- **Saved Weights (gitignored under `jepa/checkpoints/`, public weights mirrored on [Kaggle](https://www.kaggle.com/datasets/ed2ked2k/gui-jepa-sadl-distill-checkpoints)):**
   - `gui-jepa-q8_0.gguf` (496.8 MB — full 6-component pipeline)
   - `student_20m/gui-jepa-student-20m-v2-q8_0.gguf` (23.7 MB — 22M DINO+SADL encoder, ScreenSpot)
   - `student_20m/student_20m_v2_best.pt` (85 MB — v2 pre-quantization FP32 weights)
@@ -158,6 +170,10 @@ Even the 304M teacher missed some macOS desktop targets because the downstream p
   - `macos_v3/macos_desktop_actions_v3.pt` (9.0 MB — action-conditioned 8-action macOS desktop heads on OmniAct, 69.7% overall Top-1 / 83.4% action-kind acc)
   - `macos_5m/gui-jepa-student-5m-macos-q8_0.gguf` (6.46 MB — 5.76M ViT-Tiny + SADL native macOS encoder, `val_cos=0.8861`, 3.23× faster on CPU than 22M)
   - `macos_5m/student_5m_macos_best.pt` (22 MB — 5.76M FP32 pre-quantization weights)
+  - `macos_all_in_one_19m/gui-jepa-all-in-one-19m-macos-q8_0.gguf` (20.49 MB — 18.28M all-in-one offline macOS JEPA, 7/7 8-action benchmark)
+  - `macos_all_in_one_19m/tiny_jepa_19m_macos_best.pt` (70 MB — 18.28M FP32 weights)
+  - `macos_v4_yolo/gui-jepa-yolo-19m-macos-v4b-q8_0.gguf` (22.41 MB — 18.65M single-backbone YOLO-JEPA Stage B, 12 ms pure-pixel boxes, 7/7 8-action benchmark)
+  - `macos_v4_yolo/tiny_yolo_jepa_19m_macos_v4b_best.pt` (71 MB — v4b FP32 weights)
 
 ### Common Commands
 ```bash
