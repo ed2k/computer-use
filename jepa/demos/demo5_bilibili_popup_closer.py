@@ -35,6 +35,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.wintypes as wintypes
 import json
 import os
 import subprocess
@@ -43,6 +45,18 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+IS_WIN = sys.platform == "win32"
+
+if IS_WIN:
+    try:
+        # Per-Monitor V2 DPI awareness so GetWindowRect / mss / SetCursorPos share physical pixels
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            pass
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
@@ -93,8 +107,176 @@ CLOSE_LABEL_CUES = (
 )
 
 
+WIN_APP_EXE_MAP = {
+    "google chrome": ("chrome.exe",),
+    "chrome": ("chrome.exe",),
+    "microsoft edge": ("msedge.exe",),
+    "edge": ("msedge.exe",),
+    "brave browser": ("brave.exe",),
+    "brave": ("brave.exe",),
+    "firefox": ("firefox.exe",),
+}
+
+WIN_UIA_ROLE_MAP = {
+    "ButtonControl": "button",
+    "HyperlinkControl": "link",
+    "TextControl": "statictext",
+    "EditControl": "textfield",
+    "GroupControl": "group",
+    "DocumentControl": "webarea",
+    "ImageControl": "image",
+    "TabItemControl": "tab",
+    "MenuItemControl": "menuitem",
+    "CheckBoxControl": "checkbox",
+    "RadioButtonControl": "radio",
+    "ListControl": "list",
+    "ListItemControl": "listitem",
+    "PaneControl": "group",
+    "CustomControl": "group",
+}
+
+
+def _win_get_process_exe(hwnd: int) -> str:
+    pid = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    hproc = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not hproc:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(len(buf))
+        if ctypes.windll.kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+        return ""
+    finally:
+        ctypes.windll.kernel32.CloseHandle(hproc)
+
+
+def _win_get_window_bounds(hwnd: int) -> Dict[str, float]:
+    rect = wintypes.RECT()
+    # Prefer DWMWA_EXTENDED_FRAME_BOUNDS (9) to exclude invisible Windows drop shadows
+    DWMWA_EXTENDED_FRAME_BOUNDS = 9
+    res = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)
+    )
+    if res != 0:
+        ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    return {
+        "x": float(rect.left),
+        "y": float(rect.top),
+        "width": float(max(0, rect.right - rect.left)),
+        "height": float(max(0, rect.bottom - rect.top)),
+    }
+
+
+def _win_focus_window(wid: str) -> None:
+    hwnd = int(wid)
+    user32 = ctypes.windll.user32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+
+
+def _win_click(cx: int, cy: int) -> None:
+    user32 = ctypes.windll.user32
+    user32.SetCursorPos(int(cx), int(cy))
+    time.sleep(0.03)
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    time.sleep(0.03)
+    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+
+
+def _win_press_key(key_name: str, wid: Optional[str] = None) -> None:
+    if wid:
+        _win_focus_window(wid)
+        time.sleep(0.05)
+    vk_map = {"escape": 0x1B, "space": 0x20, "return": 0x0D, "enter": 0x0D}
+    vk = vk_map.get(key_name.lower())
+    if vk is None:
+        return
+    user32 = ctypes.windll.user32
+    KEYEVENTF_KEYUP = 0x0002
+    user32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.03)
+    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+
+
+def _focus_app(app_name: str, wid: str) -> None:
+    if IS_WIN:
+        _win_focus_window(wid)
+    else:
+        subprocess.run(["open", "-a", app_name], check=False)
+
+
+def _click_xy(cx: int, cy: int) -> None:
+    if IS_WIN:
+        _win_click(cx, cy)
+    else:
+        subprocess.run(["agent-desktop", "mouse-click", "--headed", f"--xy={cx},{cy}"], capture_output=True)
+
+
+def _press_key(key_name: str, wid: str) -> None:
+    if IS_WIN:
+        _win_press_key(key_name, wid)
+    else:
+        subprocess.run(["agent-desktop", "press", "--headed", "--window-id", wid, key_name], capture_output=True)
+
+
 def find_browser_bilibili_window(app_name: str = "Google Chrome") -> Optional[Dict[str, Any]]:
     """Find a visible browser window, preferring one whose title mentions Bilibili / 哔哩哔哩."""
+    if IS_WIN:
+        user32 = ctypes.windll.user32
+        wanted_exes = WIN_APP_EXE_MAP.get(app_name.lower(), (app_name.lower(),))
+        all_browser_exes = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+        matched_wins: List[Dict[str, Any]] = []
+        any_bili_wins: List[Dict[str, Any]] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if not title:
+                return True
+            bounds = _win_get_window_bounds(hwnd)
+            if bounds["width"] <= 300 or bounds["height"] <= 250:
+                return True
+            exe = _win_get_process_exe(hwnd)
+            entry = {
+                "id": str(hwnd),
+                "app_name": exe or app_name,
+                "title": title,
+                "visible": True,
+                "accessible": True,
+                "bounds": bounds,
+            }
+            low_title = title.lower()
+            is_bili = ("bilibili" in low_title) or ("哔哩哔哩" in low_title) or ("b站" in low_title)
+            if exe in wanted_exes or any(w in exe for w in wanted_exes):
+                matched_wins.append(entry)
+            elif is_bili and exe in all_browser_exes:
+                any_bili_wins.append(entry)
+            return True
+
+        user32.EnumWindows(enum_cb, 0)
+        for w in matched_wins:
+            t = w["title"].lower()
+            if "bilibili" in t or "哔哩哔哩" in t or "b站" in t:
+                return w
+        if any_bili_wins:
+            return any_bili_wins[0]
+        return matched_wins[0] if matched_wins else None
+
     out = json.loads(subprocess.check_output(["agent-desktop", "list-windows"], text=True))
     wins = [
         w for w in out.get("data", [])
@@ -115,6 +297,20 @@ def find_browser_bilibili_window(app_name: str = "Google Chrome") -> Optional[Di
 
 
 def capture_window_png(wid: str, win_bounds: Optional[Dict[str, float]] = None) -> Image.Image:
+    if IS_WIN:
+        import mss
+
+        wb = win_bounds or _win_get_window_bounds(int(wid))
+        mon = {
+            "left": int(round(wb["x"])),
+            "top": int(round(wb["y"])),
+            "width": max(1, int(round(wb["width"]))),
+            "height": max(1, int(round(wb["height"]))),
+        }
+        with mss.MSS() as sct:
+            raw = sct.grab(mon)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
         p = tmp.name
     try:
@@ -135,6 +331,68 @@ def capture_window_png(wid: str, win_bounds: Optional[Dict[str, float]] = None) 
 
 
 def get_a11y_snapshot(wid: str) -> Optional[Dict[str, Any]]:
+    if IS_WIN:
+        try:
+            import uiautomation as auto
+
+            root_ctrl = auto.ControlFromHandle(int(wid))
+            if not root_ctrl:
+                return None
+
+            # Prefer the web DocumentControl inside Chrome/Edge for fast, focused traversal
+            doc_ctrl = root_ctrl.DocumentControl(searchDepth=8)
+            start_ctrl = doc_ctrl if doc_ctrl.Exists(0.15, 0.05) else root_ctrl
+
+            deadline = time.perf_counter() + 1.5
+            count = [0]
+            max_nodes = 450
+
+            def build_node(ctrl, depth: int) -> Optional[Dict[str, Any]]:
+                if depth > 14 or count[0] >= max_nodes or time.perf_counter() > deadline:
+                    return None
+                count[0] += 1
+                try:
+                    rect = ctrl.BoundingRectangle
+                    bw = max(0, rect.right - rect.left)
+                    bh = max(0, rect.bottom - rect.top)
+                    bounds = {"x": float(rect.left), "y": float(rect.top), "width": float(bw), "height": float(bh)}
+                except Exception:
+                    bounds = {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0}
+
+                try:
+                    ctype = ctrl.ControlTypeName or ""
+                    name = (ctrl.Name or "").strip()
+                    aid = (ctrl.AutomationId or "").strip()
+                except Exception:
+                    ctype, name, aid = "", "", ""
+
+                role = WIN_UIA_ROLE_MAP.get(ctype, ctype.replace("Control", "").lower() or "group")
+                children_out: List[Dict[str, Any]] = []
+                try:
+                    for ch in ctrl.GetChildren():
+                        if count[0] >= max_nodes or time.perf_counter() > deadline:
+                            break
+                        cn = build_node(ch, depth + 1)
+                        if cn is not None:
+                            children_out.append(cn)
+                except Exception:
+                    pass
+
+                return {
+                    "name": name,
+                    "value": "",
+                    "role": role,
+                    "native_id": {"value": aid},
+                    "bounds": bounds,
+                    "available_actions": ["Click"] if role in ("button", "link", "tab", "menuitem") else [],
+                    "children": children_out,
+                }
+
+            tree = build_node(start_ctrl, 0)
+            return {"data": {"tree": tree}} if tree else None
+        except Exception:
+            return None
+
     try:
         raw = subprocess.check_output(
             ["agent-desktop", "snapshot", "--window-id", wid, "--include-bounds"],
@@ -146,8 +404,60 @@ def get_a11y_snapshot(wid: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+_WIN_OCR_ENGINE = None
+
+
+def _run_win_ocr_quick(im: Image.Image) -> List[Dict[str, Any]]:
+    """Native Windows 10/11 WinRT OCR fallback (`Windows.Media.Ocr.OcrEngine`)."""
+    global _WIN_OCR_ENGINE
+    try:
+        import asyncio
+        from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+        from winrt.windows.media.ocr import OcrEngine
+        from winrt.windows.storage.streams import DataWriter
+
+        if _WIN_OCR_ENGINE is None:
+            _WIN_OCR_ENGINE = OcrEngine.try_create_from_user_profile_languages()
+        if _WIN_OCR_ENGINE is None:
+            return []
+
+        rgba = im.convert("RGBA")
+        w, h = rgba.size
+        writer = DataWriter()
+        writer.write_bytes(rgba.tobytes())
+        sb = SoftwareBitmap.create_copy_from_buffer(
+            writer.detach_buffer(), BitmapPixelFormat.RGBA8, w, h
+        )
+
+        async def _recognize():
+            return await _WIN_OCR_ENGINE.recognize_async(sb)
+
+        res = asyncio.run(_recognize())
+        items: List[Dict[str, Any]] = []
+        for line in res.lines:
+            words = list(line.words)
+            if not words:
+                continue
+            x0 = min(wd.bounding_rect.x for wd in words)
+            y0 = min(wd.bounding_rect.y for wd in words)
+            x1 = max(wd.bounding_rect.x + wd.bounding_rect.width for wd in words)
+            y1 = max(wd.bounding_rect.y + wd.bounding_rect.height for wd in words)
+            items.append({
+                "text": line.text,
+                "x": float(x0),
+                "y": float(y0),
+                "w": float(max(1.0, x1 - x0)),
+                "h": float(max(1.0, y1 - y0)),
+            })
+        return items
+    except Exception:
+        return []
+
+
 def run_vision_ocr_quick(im: Image.Image) -> List[Dict[str, Any]]:
-    """Optional fallback: Apple Vision OCR binary if Chrome modal text isn't exposed in a11y."""
+    """Optional fallback: Windows WinRT OCR (on Windows) or Apple Vision OCR (on macOS)."""
+    if IS_WIN:
+        return _run_win_ocr_quick(im)
     ocr_bin = REPO_ROOT / "jepa" / "vision_ocr_bin"
     if not ocr_bin.is_file():
         return []
@@ -461,7 +771,7 @@ def resume_bilibili_video(
     if dry_run:
         return h14_p
 
-    subprocess.run(["agent-desktop", "mouse-click", "--headed", f"--xy={px},{py}"], capture_output=True)
+    _click_xy(px, py)
     time.sleep(0.6)
 
     # Verify video is actually moving (compare two frames 0.5s apart via 5.5M ViT-Tiny)
@@ -476,7 +786,7 @@ def resume_bilibili_video(
         return h_v2
     else:
         print(f"  [resume] Video still looks paused (drift={motion_drift:.4f}) -> sending Space hotkey!", flush=True)
-        subprocess.run(["agent-desktop", "press", "--headed", "--window-id", wid, "space"], capture_output=True)
+        _press_key("space", wid)
         time.sleep(0.4)
         im_v3 = capture_window_png(wid, wb)
         h_v3, _ = encode_tiled_2x2_192(model, im_v3, dev)
@@ -550,9 +860,9 @@ def main() -> None:
                         cx, cy, lbl, sc = hit
                         print(f"  [yolo-jepa] Predicted close target: ({cx},{cy}) score={sc:+5.2f} | {lbl}", flush=True)
                         if not args.dry_run:
-                            subprocess.run(["open", "-a", args.app], check=False)
+                            _focus_app(args.app, wid)
                             time.sleep(0.15)
-                            subprocess.run(["agent-desktop", "mouse-click", "--headed", f"--xy={cx},{cy}"], capture_output=True)
+                            _click_xy(cx, cy)
                             time.sleep(0.45)
 
                             # JEPA World-Model Verification (~35 ms): did the popup actually close?
@@ -564,7 +874,7 @@ def main() -> None:
                                 h14 = h14_after
                             else:
                                 print(f"  [verify] Click had low drift ({verify_drift:.4f}) -> auto-retry with Escape hotkey!", flush=True)
-                                subprocess.run(["agent-desktop", "press", "--headed", "--window-id", wid, "escape"], capture_output=True)
+                                _press_key("escape", wid)
                                 time.sleep(0.35)
                                 im_esc = capture_window_png(wid, wb)
                                 h14, _ = encode_tiled_2x2_192(model, im_esc, dev)
@@ -575,7 +885,7 @@ def main() -> None:
                     else:
                         print("  [fallback] No close box found -> sending Escape hotkey", flush=True)
                         if not args.dry_run:
-                            subprocess.run(["agent-desktop", "press", "--headed", "--window-id", wid, "escape"], capture_output=True)
+                            _press_key("escape", wid)
                 else:
                     print(f"[frame {frame:03d}] OK (no login popup) | drift={mean_drift:.4f} | enc={enc_ms:.0f}ms | {title}", flush=True)
             else:
