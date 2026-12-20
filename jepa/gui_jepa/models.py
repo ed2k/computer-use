@@ -130,19 +130,34 @@ class StructuralHead(nn.Module):
     Its only candidate-dependent visual input is the candidate-conditioned latent.
     """
 
-    def __init__(self, zdim=1024, tdim=512, pdim=256, cond_extra=0):
+    def __init__(self, zdim=1024, tdim=512, pdim=256, cond_extra=0, num_kinds=None,
+                 use_action_cond=False, action_dim=16):
         super().__init__()
+        nk = num_kinds or len(KINDS)
         self.proj_v = nn.Sequential(nn.Linear(zdim * 2, 512), nn.GELU(),
                                     nn.Linear(512, pdim))
         self.proj_t = nn.Sequential(nn.Linear(tdim + cond_extra, 512), nn.GELU(),
                                     nn.Linear(512, pdim))
         self.logit_scale = nn.Parameter(torch.tensor(10.0))
-        self.kind_bias = nn.Parameter(torch.zeros(len(KINDS)))
+        self.kind_bias = nn.Parameter(torch.zeros(nk))
+        self.use_action_cond = use_action_cond
+        if use_action_cond:
+            self.act_proj = nn.Sequential(nn.Linear(action_dim, 128), nn.GELU(),
+                                          nn.Linear(128, pdim))
+            self.kind_head = nn.Linear(pdim, nk)
 
-    def forward(self, roi_pred, glob_pred, cond, kind_ids):
-        v = F.normalize(self.proj_v(torch.cat([roi_pred, glob_pred], -1)), dim=-1)
-        t = F.normalize(self.proj_t(cond), dim=-1)
-        return (v * t).sum(-1) * self.logit_scale + self.kind_bias[kind_ids]
+    def forward(self, roi_pred, glob_pred, cond, kind_ids, act_vecs=None):
+        v_raw = self.proj_v(torch.cat([roi_pred, glob_pred], -1))
+        t_raw = self.proj_t(cond)
+        if self.use_action_cond and act_vecs is not None:
+            v_raw = v_raw + self.act_proj(act_vecs)
+        v = F.normalize(v_raw, dim=-1)
+        t = F.normalize(t_raw, dim=-1)
+        score = (v * t).sum(-1) * self.logit_scale + self.kind_bias[kind_ids]
+        if self.use_action_cond:
+            kind_logits = self.kind_head(t_raw)
+            score = score + kind_logits[torch.arange(kind_ids.size(0), device=kind_ids.device), kind_ids]
+        return score
 
 
 class CrossEncoderMatcher(nn.Module):

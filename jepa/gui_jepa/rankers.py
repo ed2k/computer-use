@@ -70,8 +70,11 @@ def load_reranker(ckpt_dir, device):
 @torch.no_grad()
 def rerank_click(reranker, goal_text, scores, metas, argmax_idx, step, step_cand_texts,
                  beta=1.0, gate=1.0):
-    """Returns the index of the final click (unchanged if the gate does not fire)."""
-    cjs = [j for j, mm in enumerate(metas) if mm["kind"] == "click"]
+    """Returns the index of the final mouse click (click / double_click / right_click)."""
+    picked_kind = metas[argmax_idx]["kind"]
+    if picked_kind not in ("click", "double_click", "right_click"):
+        return argmax_idx
+    cjs = [j for j, mm in enumerate(metas) if mm["kind"] == picked_kind]
     if len(cjs) < 2 or argmax_idx not in cjs:
         return argmax_idx
     cb, cf = step["cand_bounds"], step["cand_flags"]

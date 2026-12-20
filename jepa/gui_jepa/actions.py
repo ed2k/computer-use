@@ -15,6 +15,61 @@ A_DIM = 16
 KINDS = ["click", "input_text", "scroll", "navigate_back", "navigate_home",
          "wait", "open_app"]
 
+# Native macOS desktop action space (fits inside A_DIM = 16).
+MACOS_ACTION_TYPES = [
+    "click",         # 0: left-click element at (cx, cy)
+    "double_click",  # 1: double-click element at (cx, cy)
+    "right_click",   # 2: context-menu right-click element at (cx, cy)
+    "input_text",    # 3: click & type into editable element at (cx, cy)
+    "hotkey",        # 4: keyboard shortcut / key press (Cmd+C, Enter, Esc, ...)
+    "scroll",        # 5: mouse wheel scroll (up, down, left, right)
+    "open_app",      # 6: open / focus macOS application
+    "wait",          # 7: wait / no-op
+]
+MACOS_KINDS = list(MACOS_ACTION_TYPES)
+
+
+def encode_macos_action(atype: str, x: float = 0., y: float = 0., sdir: str = None):
+    """16-d macOS desktop action vector: type one-hot (8) + (x, y) (2) + scroll dir (4) + pad (2)."""
+    v = torch.zeros(A_DIM)
+    if atype in MACOS_ACTION_TYPES:
+        v[MACOS_ACTION_TYPES.index(atype)] = 1.
+    v[8], v[9] = x, y
+    if sdir in SCROLL_DIRS:
+        v[10 + SCROLL_DIRS.index(sdir)] = 1.
+    return v
+
+
+def build_macos_candidate_actions(step, include_double_right: bool = True):
+    """Returns (action_vecs (N, 16), metas) for macOS desktop UI elements and global actions."""
+    cb, cf = step["cand_bounds"], step["cand_flags"]
+    acts, metas = [], []
+    for i in range(cb.size(0)):
+        cx = float((cb[i, 0] + cb[i, 2]) / 2)
+        cy = float((cb[i, 1] + cb[i, 3]) / 2)
+        acts.append(encode_macos_action("click", cx, cy))
+        metas.append({"kind": "click", "cand": i, "cx": cx, "cy": cy})
+        if include_double_right:
+            acts.append(encode_macos_action("double_click", cx, cy))
+            metas.append({"kind": "double_click", "cand": i, "cx": cx, "cy": cy})
+            acts.append(encode_macos_action("right_click", cx, cy))
+            metas.append({"kind": "right_click", "cand": i, "cx": cx, "cy": cy})
+        if cf[i, 2] > 0:  # editable -> input_text
+            acts.append(encode_macos_action("input_text", cx, cy))
+            metas.append({"kind": "input_text", "cand": i, "cx": cx, "cy": cy})
+    for d in SCROLL_DIRS:
+        acts.append(encode_macos_action("scroll", 0.5, 0.5, d))
+        metas.append({"kind": "scroll", "dir": d})
+    for g in ("hotkey", "open_app", "wait"):
+        acts.append(encode_macos_action(g))
+        metas.append({"kind": g})
+    return torch.stack(acts), metas
+
+
+def macos_kind_id(m):
+    k = m["kind"]
+    return MACOS_KINDS.index(k) if k in MACOS_KINDS else 0
+
 
 def encode_action(atype: str, x: float = 0., y: float = 0., sdir: str = None):
     """16-d action vector: type one-hot (8) + normalised (x, y) + scroll direction (4)."""

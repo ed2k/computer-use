@@ -19,3 +19,4 @@ venv/
 # Downloaded model weights & local recorded trajectories
 jepa/checkpoints/
 jepa/desktop_data/
+jepa/vision_ocr_bin

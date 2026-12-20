@@ -81,21 +81,35 @@ Saved for future offline fine-tuning and inspected with `jepa/view_distill_datas
 - `x_val_u8`: `(60, 3, 224, 224)` `uint8`, `y_val_fp16`: `(60, 196, 1024)` `float16`
 - `imagenet_mean` / `imagenet_std` for normalization
 
-### v1 vs. v2 Distillation & Live WeChat Benchmark
+### v1 vs. v2 vs. v3 (Native macOS OS-Atlas) Distillation
 - **v1 (`colab_train_20m.py`):** 20.43M (`depth=11`, random init), 600 ScreenSpot images, 40 epochs.
 - **v2 (`colab_train_20m_v2.py`):** 22.21M (**DINO-pretrained `vit_small_patch16_224.dino`**, `depth=12`), **all 1,272 ScreenSpot screenshots + 60 local macOS `captures/`** (streamed directly to `224×224` to stay under Colab's 12.7 GB RAM), differential LR (`3e-4` backbone / `1e-3` projector), `SmoothL1 + 2× Cosine + SADL`, 40 epochs.
+- **v3 (`colab_train_macos_v3.py`):** 22.21M DINO + SADL trained on **native macOS desktop screenshots** from [`OS-Copilot/OS-Atlas-data`](https://huggingface.co/datasets/OS-Copilot/OS-Atlas-data) (`desktop_domain/macos_images.zip`), using **3,240 train views** (full screen + `2×2` quadrant crops) + **120 held-out macOS val screens** for 30 epochs on Colab T4 (~6.5 min).
 
-| Metric | Teacher (304M ViT-L/16) | Student v1 (20M scratch) | **Student v2 (22M DINO + SADL)** |
-| :--- | :--- | :--- | :--- |
-| **Parameters** | 304M | 20.43M | **22.21M** |
-| **Size (Q8_0 GGUF)** | ~320 MB (1.1 GB FP32) | 21.9 MB | **23.7 MB** (85 MB FP32) |
-| **CPU Encode Latency** | 380 ms | 27 ms | **30 ms (12.7× faster)** |
-| **Held-Out Val Cosine** | 1.0000 | 0.7698 | **0.8928** (+0.123) |
-| **Val SmoothL1 Loss** | 0.0000 | 0.7896 | **0.4693** (−41% error) |
-| **Encoder Effective Rank (`H_erank`)** | — | 69.0 | **199.3** (2.9× higher, collapse-free) |
-| **Live WeChat Patch Cosine** | 1.0000 | 0.6674 | **0.8319** (+0.165) |
-| **Action Score MAE vs. Teacher** | 0.000 | 0.46 – 1.03 | **0.32 – 0.51** |
-| **Live WeChat Top-1 Agreement** | 6 / 6 | 3 / 6 (50%) | **4 / 6 (67%)** |
+| Metric | Teacher (304M ViT-L/16) | Student v1 (20M scratch) | Student v2 (22M ScreenSpot) | **Student v3 (22M Native macOS)** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Parameters** | 304M | 20.43M | 22.21M | **22.21M** |
+| **Size (Q8_0 GGUF)** | ~320 MB (1.1 GB FP32) | 21.9 MB | 23.7 MB (85 MB FP32) | **23.74 MB** (85 MB FP32) |
+| **CPU Encode Latency** | 380 ms | 27 ms | 30 ms (12.7× faster) | **30 ms (12.7× faster)** |
+| **Held-Out Val Cosine** | 1.0000 | 0.7698 | 0.8928 | **0.9193** (+0.0265 over v2) |
+| **Val SmoothL1 Loss** | 0.0000 | 0.7896 | 0.4693 | **0.3694** (−21% vs. v2) |
+| **Encoder Effective Rank (`H_erank`)** | — | 69.0 | 199.3 | **172.1** (collapse-free) |
+| **Live WeChat Patch Cosine** | 1.0000 | 0.6674 | 0.8319 | — |
+| **Action Score MAE vs. Teacher** | 0.000 | 0.46 – 1.03 | 0.32 – 0.51 | — |
+| **Live WeChat Top-1 Agreement** | 6 / 6 | 3 / 6 (50%) | 4 / 6 (67%) | — |
+
+### Controlled A/B Ablation: Does `zju3dv/SADL` Actually Help? (`jepa/ablation_sadl_colab.py`)
+Same seed (`42`), same random init, same batch order, same 1,680 frozen teacher targets, 25 epochs each on Colab T4:
+
+| Metric (Epoch 25) | Run A: **NO SADL** (`0.0`) | Run B: **WITH SADL** (`0.05`) | Delta (B − A) |
+| :--- | ---: | ---: | ---: |
+| **Val Cosine Similarity** | 0.6107 (best: 0.6123) | **0.6911** (best: **0.6928**) | **+0.0804** |
+| **Val SmoothL1 Loss** | 1.0645 | **0.9438** | **−0.1206** |
+| **Encoder Effective Rank (`H_erank`)** | 15.0 | **20.7** | **+5.7 (+38%)** |
+| **Projector Effective Rank (`Z_erank`)** | 8.0 | **8.7** | **+0.7** |
+| **Wall Time (25 epochs, T4)** | 148.3 s | 168.8 s | +13.8% |
+
+**Conclusion:** Yes — even with a frozen non-collapsed teacher, SADL's Supply bridge fires immediately at Epoch 1 (`bridge=0.1667`, lifting `H_erank` from `1.7 → 2.6`) to prevent early rank bottleneck behind the BatchNorm projector, yielding **+0.0804 higher `val_cos`**, **−11.3% lower L1 error**, and **+38% higher encoder effective rank** at Epoch 25.
 
 ---
 
@@ -110,6 +124,20 @@ Even the 304M teacher missed some macOS desktop targets because the downstream p
    - Captured **262 macOS desktop steps** across Google Chrome (86), Brave Browser (102), Warp (8), and Antigravity IDE (66) — split 210 train / 52 held-out val.
    - Kept the 22M v2 student, CLIP, and MiniLM backbones frozen and fine-tuned only **`StructuralHead` + `ClickReranker.head`** (~1.2M params) for 30 epochs on CPU (110s).
    - **Held-out macOS Top-1 Accuracy:** **`55.8% → 88.5%`** (**+32.7 pts**), saved as an **8.49 MB** adapter (`jepa/checkpoints/desktop_heads/desktop_heads.pt`).
+3. **Stage 2 Native macOS Grounding Fine-Tuning on `OS-Atlas-data` (`jepa/colab_train_macos_v3.py`):**
+   - Fine-tuned `StructuralHead` + `ClickReranker.head` on **703 train / 177 held-out val** native macOS screens from `OS-Copilot/OS-Atlas-data` (`desktop_domain/macos_splited.json`) using `2×2` tiled v3 student features for 20 epochs on Colab T4.
+   - **Held-out OS-Atlas macOS Top-1 Grounding Accuracy:**
+     - Before fine-tuning (Android heads + v3 macOS student): `base = 87.6%`, `+reranker = 89.8%`
+     - After 20 epochs fine-tuning: **`base = 91.0%`**, **`+reranker = 92.1%`**
+   - Saved as `jepa/checkpoints/macos_v3/macos_desktop_heads_v3.pt` (8.5 MB).
+4. **8-Action macOS Desktop Action-Space Adaptation (`jepa/colab_train_macos_actions.py`):**
+   - Added native macOS desktop action space (`MACOS_KINDS`: `click`, `double_click`, `right_click`, `input_text`, `hotkey`, `scroll`, `open_app`, `wait`) in `jepa/gui_jepa/actions.py`, `models.py` (`StructuralHead(..., use_action_cond=True)` with `act_proj` + `kind_head`), and `rankers.py`.
+   - Fine-tuned `StructuralHead(num_kinds=8, use_action_cond=True)` + `ClickReranker.head` on **Writer/omniact desktop** (`3,599` train / `614` val steps across `99` unique desktop screens, `2×2` tiled v3 student) on Colab T4.
+   - **Held-out OmniAct Desktop Results (Action-Conditioned Head vs. Baseline Head):**
+     - Overall Top-1 (exact action kind + exact target element/direction): **`5.4% → 69.7%`** (up from `45.0%` without `act_proj`/`kind_head`, **+24.7 pts**)
+     - Action-Kind Accuracy: **`83.4%`** (peak `84.5%`)
+     - Per-kind Top-1: `hotkey` **100%**, `scroll` **100%** (was 20%), `open_app` **100%**, `wait` **100%**, `right_click` **80.0%** (was 2.5%), `input_text` **77.6%**, `double_click` **65.0%** (was 0.0%), `click` **44.2%** (was 26.3%).
+   - Saved as `jepa/checkpoints/macos_v3/macos_desktop_actions_v3.pt` (`action_space="macos_v2_actcond"`).
 
 ---
 
@@ -118,14 +146,18 @@ Even the 304M teacher missed some macOS desktop targets because the downstream p
 ### Key Files
 - **Core & Adapters:** `jepa/gui_jepa/`, `jepa/sadl/`, `jepa/desktop_adapter.py`, `jepa/student_jepa.py`, `jepa/tiled_encoder.py`
 - **GGUF Packaging & Loading:** `jepa/export_gguf.py`, `jepa/gguf_loader.py`, `jepa/verify_gguf.py`
-- **Training & Recording:** `jepa/colab_train_20m.py`, `jepa/colab_train_20m_v2.py`, `jepa/train_sadl_student.py`, `jepa/train_sadl_student_colab.ipynb`, `jepa/record_macos_steps.py`, `jepa/finetune_desktop_heads.py`
-- **Tools & Demos:** `jepa/test_live_action_ranking.py`, `jepa/wechat_jepa_agent.py`, `jepa/view_distill_dataset.py`
+- **Training & Recording:** `jepa/colab_train_20m.py`, `jepa/colab_train_20m_v2.py`, `jepa/colab_train_macos_v3.py`, `jepa/train_sadl_student.py`, `jepa/train_sadl_student_colab.ipynb`, `jepa/record_macos_steps.py`, `jepa/finetune_desktop_heads.py`
+- **Tools & Demos:** `jepa/test_live_action_ranking.py`, `jepa/wechat_jepa_agent.py`, `jepa/view_distill_dataset.py`, `jepa/inspect_around_mouse.py`
 - **Saved Weights (gitignored under `jepa/checkpoints/`):**
   - `gui-jepa-q8_0.gguf` (496.8 MB — full 6-component pipeline)
-  - `student_20m/gui-jepa-student-20m-v2-q8_0.gguf` (23.7 MB — 22M DINO+SADL encoder)
-  - `student_20m/student_20m_v2_best.pt` (85 MB — pre-quantization FP32 weights)
+  - `student_20m/gui-jepa-student-20m-v2-q8_0.gguf` (23.7 MB — 22M DINO+SADL encoder, ScreenSpot)
+  - `student_20m/student_20m_v2_best.pt` (85 MB — v2 pre-quantization FP32 weights)
   - `student_20m/distill_data.pt` (884 MB — 1,680 cached `(image, teacher_latent)` pairs)
-  - `desktop_heads/desktop_heads.pt` (8.49 MB — macOS-adapted policy heads)
+  - `desktop_heads/desktop_heads.pt` (8.49 MB — macOS-adapted policy heads, local apps)
+  - `macos_v3/gui-jepa-student-22m-macos-v3-q8_0.gguf` (23.74 MB — 22M DINO+SADL encoder, native macOS OS-Atlas)
+  - `macos_v3/student_22m_macos_v3_best.pt` (85 MB — v3 pre-quantization FP32 weights)
+  - `macos_v3/macos_desktop_heads_v3.pt` (8.5 MB — v3 macOS-adapted policy heads, 92.1% OS-Atlas val Top-1)
+  - `macos_v3/macos_desktop_actions_v3.pt` (9.0 MB — action-conditioned 8-action macOS desktop heads on OmniAct, 69.7% overall Top-1 / 83.4% action-kind acc)
 
 ### Common Commands
 ```bash
