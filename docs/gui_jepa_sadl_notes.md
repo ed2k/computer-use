@@ -85,18 +85,16 @@ Saved for future offline fine-tuning and inspected with `jepa/view_distill_datas
 - **v1 (`colab_train_20m.py`):** 20.43M (`depth=11`, random init), 600 ScreenSpot images, 40 epochs.
 - **v2 (`colab_train_20m_v2.py`):** 22.21M (**DINO-pretrained `vit_small_patch16_224.dino`**, `depth=12`), **all 1,272 ScreenSpot screenshots + 60 local macOS `captures/`** (streamed directly to `224×224` to stay under Colab's 12.7 GB RAM), differential LR (`3e-4` backbone / `1e-3` projector), `SmoothL1 + 2× Cosine + SADL`, 40 epochs.
 - **v3 (`colab_train_macos_v3.py`):** 22.21M DINO + SADL trained on **native macOS desktop screenshots** from [`OS-Copilot/OS-Atlas-data`](https://huggingface.co/datasets/OS-Copilot/OS-Atlas-data) (`desktop_domain/macos_images.zip`), using **3,240 train views** (full screen + `2×2` quadrant crops) + **120 held-out macOS val screens** for 30 epochs on Colab T4 (~6.5 min).
+- **5.8M Tiny (`colab_train_5m_macos.py`):** 5.76M (**`vit_tiny_patch16_224.augreg_in21k_ft_in1k`**, `embed_dim=192, depth=12, heads=3`) + SADL on the **exact same 3,240 native macOS OS-Atlas views**, 35 epochs on Colab T4 (4.0 min).
 
-| Metric | Teacher (304M ViT-L/16) | Student v1 (20M scratch) | Student v2 (22M ScreenSpot) | **Student v3 (22M Native macOS)** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Parameters** | 304M | 20.43M | 22.21M | **22.21M** |
-| **Size (Q8_0 GGUF)** | ~320 MB (1.1 GB FP32) | 21.9 MB | 23.7 MB (85 MB FP32) | **23.74 MB** (85 MB FP32) |
-| **CPU Encode Latency** | 380 ms | 27 ms | 30 ms (12.7× faster) | **30 ms (12.7× faster)** |
-| **Held-Out Val Cosine** | 1.0000 | 0.7698 | 0.8928 | **0.9193** (+0.0265 over v2) |
-| **Val SmoothL1 Loss** | 0.0000 | 0.7896 | 0.4693 | **0.3694** (−21% vs. v2) |
-| **Encoder Effective Rank (`H_erank`)** | — | 69.0 | 199.3 | **172.1** (collapse-free) |
-| **Live WeChat Patch Cosine** | 1.0000 | 0.6674 | 0.8319 | — |
-| **Action Score MAE vs. Teacher** | 0.000 | 0.46 – 1.03 | 0.32 – 0.51 | — |
-| **Live WeChat Top-1 Agreement** | 6 / 6 | 3 / 6 (50%) | 4 / 6 (67%) | — |
+| Metric | Teacher (304M ViT-L/16) | Student v1 (20M scratch) | Student v2 (22M ScreenSpot) | Student v3 (22M macOS) | **Student 5.8M (ViT-Tiny macOS)** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Parameters** | 304M | 20.43M | 22.21M | 22.21M | **5.76M** (53× smaller) |
+| **Size (Q8_0 GGUF)** | ~320 MB (1.1 GB FP32) | 21.9 MB | 23.7 MB | 23.74 MB | **6.46 MB** (3.7× smaller than v3) |
+| **CPU Encode Latency** | ~380+ ms | 27 ms | 30 ms | 143.3 ms (cold/load) | **44.4 ms (3.23× faster than v3)** |
+| **Held-Out Val Cosine** | 1.0000 | 0.7698 | 0.8928 | **0.9193** | **0.8861** (−0.033 vs. v3) |
+| **Val SmoothL1 Loss** | 0.0000 | 0.7896 | 0.4693 | **0.3694** | **0.4831** |
+| **Encoder Effective Rank (`H_erank`)** | — | 69.0 | 199.3 | 172.1 | **61.2** (out of 192 dim) |
 
 ### Controlled A/B Ablation: Does `zju3dv/SADL` Actually Help? (`jepa/ablation_sadl_colab.py`)
 Same seed (`42`), same random init, same batch order, same 1,680 frozen teacher targets, 25 epochs each on Colab T4:
@@ -158,6 +156,8 @@ Even the 304M teacher missed some macOS desktop targets because the downstream p
   - `macos_v3/student_22m_macos_v3_best.pt` (85 MB — v3 pre-quantization FP32 weights)
   - `macos_v3/macos_desktop_heads_v3.pt` (8.5 MB — v3 macOS-adapted policy heads, 92.1% OS-Atlas val Top-1)
   - `macos_v3/macos_desktop_actions_v3.pt` (9.0 MB — action-conditioned 8-action macOS desktop heads on OmniAct, 69.7% overall Top-1 / 83.4% action-kind acc)
+  - `macos_5m/gui-jepa-student-5m-macos-q8_0.gguf` (6.46 MB — 5.76M ViT-Tiny + SADL native macOS encoder, `val_cos=0.8861`, 3.23× faster on CPU than 22M)
+  - `macos_5m/student_5m_macos_best.pt` (22 MB — 5.76M FP32 pre-quantization weights)
 
 ### Common Commands
 ```bash
