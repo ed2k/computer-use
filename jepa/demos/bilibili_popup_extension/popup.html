@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Bilibili Popup Closer</title>
+  <style>
+    body {
+      width: 260px;
+      margin: 0;
+      padding: 14px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      background: #131720;
+      color: #e8edf5;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 4px 0;
+      color: #7cffb2;
+    }
+    .sub {
+      font-size: 11px;
+      color: #8b95a7;
+      margin-bottom: 12px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 0;
+      border-top: 1px solid #232a38;
+      font-size: 13px;
+    }
+    .stat {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 10px;
+      padding: 8px 10px;
+      background: #1b2230;
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .count {
+      font-weight: 700;
+      color: #7cffb2;
+      font-size: 15px;
+    }
+    button {
+      background: #283246;
+      color: #d6deeb;
+      border: none;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #36435d;
+    }
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: #7cffb2;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h1>Bilibili Popup Closer</h1>
+  <div class="sub">Auto-dismiss login modal &amp; resume video</div>
+
+  <label class="row">
+    <span>Auto-close login popup</span>
+    <input type="checkbox" id="enabled" checked />
+  </label>
+
+  <label class="row">
+    <span>Auto-resume video</span>
+    <input type="checkbox" id="autoResume" checked />
+  </label>
+
+  <div class="stat">
+    <span>Popups closed: <span class="count" id="closedCount">0</span></span>
+    <button id="resetBtn">Reset</button>
+  </div>
+
+  <div class="stat">
+    <span id="testStatus" style="color:#8b95a7;">Ready</span>
+    <button id="testBtn">Close Now</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
